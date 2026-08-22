@@ -2,7 +2,56 @@
 
 
 """
-    struct ScopedSetting{T,F<:Base.Callable}
+    struct DefaultValue
+
+The type of [`default_value`](@ref).
+"""
+struct DefaultValue end
+@compat public DefaultValue
+
+"""
+    default_value
+
+A sentinel value that indicates that a default value is to be used.
+
+Assigning `default_value` in settings, constructors and keyword arguments
+selects the default, complementing `nothing` ("no value") and `missing`
+("value unknown"). Assigning it to a [`ScopedSetting`](@ref) removes its
+global override and restores its original default behavior.
+"""
+const default_value = DefaultValue()
+export default_value
+
+
+# Probe Base directly: on Julia v1.10 the ScopedValues binding is the
+# ScopedValues.jl package, which must not trigger the native path even if a
+# future release adds an AbstractScopedValue for parity:
+const _HAS_ABSTRACT_SCOPED_VALUE = isdefined(Base, :ScopedValues) && isdefined(Base.ScopedValues, :AbstractScopedValue)
+
+@static if _HAS_ABSTRACT_SCOPED_VALUE
+    mutable struct ScopedSetting{T,F<:Base.Callable} <: ScopedValues.AbstractScopedValue{T}
+        const _f_default::F
+        @atomic _override::Union{DefaultValue,T}
+
+        function ScopedSetting{T,F}(f_default::F) where {T,F<:Base.Callable}
+            return new{T,F}(f_default, DefaultValue())
+        end
+    end
+else
+    # Julia < v1.13, no AbstractScopedValue to subtype, wrap a ScopedValue:
+    mutable struct ScopedSetting{T,F<:Base.Callable}
+        const _f_default::F
+        @atomic _override::Union{DefaultValue,T}
+        const _scopedval::ScopedValue{T}
+
+        function ScopedSetting{T,F}(f_default::F) where {T,F<:Base.Callable}
+            return new{T,F}(f_default, DefaultValue(), ScopedValue{T}())
+        end
+    end
+end
+
+"""
+    mutable struct ScopedSetting{T,F<:Base.Callable}
 
 A scoped setting, similar to a `ScopedValues.ScopedValue`, but with a mutable
 global default value.
@@ -13,129 +62,185 @@ Constructors:
 ScopedSetting(x_default)
 ScopedSetting(f_default::Function)
 ScopedSetting(ctor_default::Type)
+ScopedSetting{T}(x_default)
+ScopedSetting{T}(f_default::Function)
+ScopedSetting{T}(ctor_default::Type)
 ScopedSetting{T,F}(f_default::F) where {T,F<:Base.Callable}
 ```
 
+`Function` and `Type` arguments are always taken as default-value factories.
+To use a callable or type as the default value itself, wrap it in `Returns`.
+Factories run on every access and may run concurrently on different tasks, so
+factories that mutate shared state must synchronize themselves. Task-local
+impurity like `rand()` is safe.
+
 Example:
 
-```julia
-s = ScopedSetting(42)
+```jldoctest
+julia> s = ScopedSetting(42)
+ScopedSetting{Int64}(42)
 
-s[] == 42
+julia> s[]
+42
 
-s[] = 11
-s[] == 11
+julia> s[] = 11;
 
-s[] = nothing
-s[] == 42
+julia> s[]
+11
 
-with(s => 21) do
-    s[] == 21
-end
+julia> s[] = default_value;
 
-s[] == 42
+julia> s[]
+42
+
+julia> with(s => 21) do
+           s[]
+       end
+21
+
+julia> s[]
+42
 ```
-"""
-struct ScopedSetting{T,F<:Base.Callable}
-    _scopedval::ScopedValue{Union{Nothing,T}}
-    _f_default::F
-    _ref_override_val::Ref{Union{Nothing,T}}
-    _ref_override_lock::ReentrantLock
 
-    # To avoid Aqua unbound type parameter error (default ctor can't infer T if _scopedval and _ref_override_val are nothing):
-    function ScopedSetting{T,F}(scopedval::ScopedValue{Union{Nothing,T}}, _f_default::F, _ref_override_val::Ref{Union{Nothing,T}}, _ref_override_lock::ReentrantLock) where {T,F<:Base.Callable}
-        return new{T,F}(scopedval, _f_default, _ref_override_val, _ref_override_lock)
-    end
-end
+[`default_value`](@ref) and [`ScopedSettings.unchanged`](@ref ScopedSettings.unchanged) are
+special only when assigned to a setting, not as scoped values. `T` itself is
+unrestricted and may include `Nothing`, e.g.
+`ScopedSetting{Union{Nothing,Int}}(0)`.
+
+`isassigned` and `ScopedValues.get` are supported on all Julia versions. On
+Julia >= v1.13, `ScopedSetting` is a subtype of
+`Base.ScopedValues.AbstractScopedValue`.
+"""
+ScopedSetting
+
 export ScopedSetting
 
-
-function ScopedSetting{T,F}(f_default::F) where {T,F<:Base.Callable}
-    return ScopedSetting{T,F}(
-        ScopedValue{Union{Nothing,T}}(nothing),
-        f_default,
-        Ref{Union{Nothing,T}}(nothing),
-        ReentrantLock()
-    )
+function ScopedSetting{T}(x_default) where T
+    f_default = Returns(convert(T, x_default))
+    return ScopedSetting{T,typeof(f_default)}(f_default)
 end
 
-ScopedSetting{T1}(x_default::T2) where {T1,T2} = ScopedSetting{T1,Returns{T2}}(Returns(x_default))
+ScopedSetting{T}(f_default::F) where {T,F<:Function} = ScopedSetting{T,F}(f_default)
+
+ScopedSetting{T}(ctor_default::Type{U}) where {T,U} = ScopedSetting{T,Type{U}}(ctor_default)
 
 ScopedSetting(x_default::T) where T = ScopedSetting{T}(x_default)
 
 function ScopedSetting(f_default::F) where {F<:Function}
-    T = Core.Compiler.return_type(f_default, Tuple{})
+    T = Base.promote_op(f_default)
     ScopedSetting{T,F}(f_default)
 end
 
 ScopedSetting(ctor_default::Type{T}) where T = ScopedSetting{T,Type{T}}(ctor_default)
 
-function Base.getindex(s::ScopedSetting{T}) where T
-    x_scoped = s._scopedval[]
-    if isnothing(x_scoped)
-        @lock s._ref_override_lock begin
-            x_override = s._ref_override_val[]
-            if isnothing(x_override)
-                return s._f_default()::T
-            else
-                return x_override::T
-            end
-        end
-    else
-        return x_scoped::T
-    end    
+
+Base.eltype(::Type{<:ScopedSetting{T}}) where T = T
+
+function _default_value(s::ScopedSetting{T}) where T
+    x_override = @atomic s._override
+    return x_override isa DefaultValue ? convert(T, s._f_default())::T : x_override
 end
 
-function Base.setindex!(s::ScopedSetting, new_default)
-    if isnothing(s._scopedval[])
-        @lock s._ref_override_lock s._ref_override_val[] = new_default
-    else
-        error("Can't set ScopedSetting default value when inside of a non-default scope/context")
+function Base.setindex!(s::ScopedSetting{T}, x) where T
+    _check_not_shadowed(s)
+    @atomic s._override = convert(T, x)
+    return s
+end
+
+function Base.setindex!(s::ScopedSetting, ::DefaultValue)
+    _check_not_shadowed(s)
+    @atomic s._override = DefaultValue()
+    return s
+end
+
+# A pure no-op, so it is safe even where real assignments would be rejected:
+Base.setindex!(s::ScopedSetting, ::Unchanged) = s
+
+function _check_not_shadowed(s::ScopedSetting)
+    if _is_shadowed(s)
+        error("Can't set the global default value of a ScopedSetting inside a scope that sets it")
     end
-    return new_default
+    return nothing
 end
 
-
-_AnyScoped = Union{<:ScopedSetting,<:ScopedValue}
-
-_get_scopedvalue(v::ScopedValue) = v
-_get_scopedvalue(s::ScopedSetting) = s._scopedval
-
-_scopedvalue_pair(pair::Pair{<:ScopedValue}) = pair
-_scopedvalue_pair(pair::Pair{<:ScopedSetting}) = _get_scopedvalue(pair.first) => pair.second
-
-
-@inline function ScopedValues.with(f, pair::Pair{<:_AnyScoped}, rest::Pair{<:_AnyScoped}...)
-    with(f, _scopedvalue_pair(pair), map(_scopedvalue_pair, rest)...)
-end
-
-
-# Implements support for @with, modified versions of ScopedValues.Scope methods for ScopedValue:
-
-@inline function ScopedValues.Scope(parent::Union{Nothing, Scope}, key::ScopedSetting{T}, value) where T
-    return Scope(parent, key._scopedval, value)
-end
-
-
-@static if isdefined(Base, :ScopedValues)
-    # Specialize Base.ScopedValues.Scope methods:
-
-    @inline function ScopedValues.Scope(scope, pair::Pair{<:ScopedSetting})
-        return Scope(scope, pair...)
+function Base.show(io::IO, s::ScopedSetting{T}) where T
+    print(io, ScopedSetting, '{', T, "}(")
+    try
+        show(IOContext(io, :typeinfo => T), s[])
+    catch err
+        err isa InterruptException && rethrow()
+        print(io, "<error>")
     end
+    print(io, ')')
+end
 
-    function ScopedValues.Scope(scope, pair1::Pair{<:_AnyScoped}, pair2::Pair{<:_AnyScoped}, pairs::Pair{<:_AnyScoped}...)
-        # Unroll this loop through recursion to make sure that
-        # our compiler optimization support works
-        return Scope(Scope(scope, pair1...), pair2, pairs...)
+
+@static if _HAS_ABSTRACT_SCOPED_VALUE
+    # hasdefault/getdefault are the (not yet public) AbstractScopedValue
+    # extension interface, with/@with/getindex/get/isassigned then come
+    # from ScopedValues directly:
+
+    ScopedValues.hasdefault(::ScopedSetting) = true
+    ScopedValues.getdefault(s::ScopedSetting) = _default_value(s)
+
+    function _is_shadowed(s::ScopedSetting)
+        scope = Core.current_scope()::Union{Nothing,Scope}
+        return scope !== nothing && haskey(scope.values, s)
     end
 else
-    # Specialize ScopedValues.Scope methods (Julia < v1.11):
+    # Julia < v1.13:
 
-    function Scope(scope, pairs::Pair{<:_AnyScoped}...)
-        for pair in pairs
-            scope = Scope(scope, pair...)
+    function Base.getindex(s::ScopedSetting{T}) where T
+        maybe_scoped = ScopedValues.get(s._scopedval)
+        return maybe_scoped isa Nothing ? _default_value(s) : something(maybe_scoped)::T
+    end
+
+    # Same API as inherited from AbstractScopedValue on Julia >= v1.13:
+    Base.isassigned(::ScopedSetting) = true
+    ScopedValues.get(s::ScopedSetting{T}) where T = Some{T}(s[])
+
+    # Not isassigned: that only tests for a default value in ScopedValues < v1.6.2:
+    _is_shadowed(s::ScopedSetting) = !isnothing(ScopedValues.get(s._scopedval))
+
+    const _AnyScoped = Union{ScopedSetting,ScopedValue}
+
+    _scopedvalue_pair(pair::Pair{<:ScopedValue}) = pair
+    _scopedvalue_pair(pair::Pair{<:ScopedSetting}) = pair.first._scopedval => convert(eltype(pair.first), pair.second)
+
+    # Implements support for @with, modified versions of ScopedValues.Scope methods for ScopedValue:
+
+    @inline function ScopedValues.Scope(parent::Union{Nothing, Scope}, key::ScopedSetting{T}, value) where T
+        return Scope(parent, key._scopedval, convert(T, value))
+    end
+
+    @static if isdefined(Base, :ScopedValues)
+        # Julia v1.11/v1.12, specialize Base.ScopedValues methods:
+
+        function ScopedValues.with(f, pair::Pair{<:_AnyScoped}, rest::Pair{<:_AnyScoped}...)
+            @with(_scopedvalue_pair(pair), map(_scopedvalue_pair, rest)..., f())
         end
-        return scope::Scope
+
+        @inline function ScopedValues.Scope(scope, pair::Pair{<:ScopedSetting})
+            return Scope(scope, pair...)
+        end
+
+        function ScopedValues.Scope(scope, pair1::Pair{<:_AnyScoped}, pair2::Pair{<:_AnyScoped}, pairs::Pair{<:_AnyScoped}...)
+            # Unroll this loop through recursion to make sure that
+            # our compiler optimization support works
+            return Scope(Scope(scope, pair1...), pair2, pairs...)
+        end
+    else
+        # Julia v1.10, specialize ScopedValues.jl methods:
+
+        @inline function ScopedValues.with(f, pair::Pair{<:_AnyScoped}, rest::Pair{<:_AnyScoped}...)
+            with(f, _scopedvalue_pair(pair), map(_scopedvalue_pair, rest)...)
+        end
+
+        function Scope(scope, pairs::Pair{<:_AnyScoped}...)
+            for pair in pairs
+                scope = Scope(scope, pair...)
+            end
+            return scope::Scope
+        end
     end
 end
